@@ -223,37 +223,65 @@ export class OpenAICompatModel implements ModelClient {
     };
     if (this.sessionId) headers["x-opencode-session"] = this.sessionId;
 
+    // One deadline covers both the TCP/headers wait and reading the body.
+    // AbortSignal alone is not enough: in the live eval, a few hung OpenCode
+    // requests sat past MODEL_TIMEOUT (default 120s) for 5–9 minutes, then
+    // failed with "fetch failed". A Promise.race backstop rejects at the
+    // deadline even if abort() is ignored by the runtime or a proxy.
     const ac = new AbortController();
+    const deadline = Date.now() + this.timeoutMs;
+    const timeoutMessage = `request to ${url} timed out after ${this.timeoutMs}ms`;
     const timer = setTimeout(() => ac.abort(), this.timeoutMs);
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: ac.signal,
+
+    const withDeadline = <T>(p: Promise<T>): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const ms = Math.max(0, deadline - Date.now());
+        const t = setTimeout(() => {
+          ac.abort();
+          reject(new ModelError(timeoutMessage));
+        }, ms);
+        p.then(
+          (v) => {
+            clearTimeout(t);
+            resolve(v);
+          },
+          (e) => {
+            clearTimeout(t);
+            reject(e);
+          },
+        );
       });
+
+    try {
+      const response = await withDeadline(
+        fetch(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: ac.signal,
+        }),
+      );
+      const text = await withDeadline(response.text());
+      if (!response.ok) {
+        throw new ModelError(`HTTP ${response.status} from ${url}: ${text.slice(0, 2000)}`);
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        throw new ModelError(`unexpected non-JSON response from ${url}: ${text.slice(0, 500)}`);
+      }
+      return this.parsePayload(payload);
     } catch (err) {
+      if (err instanceof ModelError) throw err;
       const name = (err as Error).name;
-      if (name === "AbortError") {
-        throw new ModelError(`request to ${url} timed out after ${this.timeoutMs}ms`);
+      if (name === "AbortError" || name === "TimeoutError") {
+        throw new ModelError(timeoutMessage);
       }
       throw new ModelError(`request to ${url} failed: ${(err as Error).message}`);
     } finally {
       clearTimeout(timer);
     }
-
-    const text = await response.text();
-    if (!response.ok) {
-      throw new ModelError(`HTTP ${response.status} from ${url}: ${text.slice(0, 2000)}`);
-    }
-    let payload: unknown;
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      throw new ModelError(`unexpected non-JSON response from ${url}: ${text.slice(0, 500)}`);
-    }
-    return this.parsePayload(payload);
   }
 
   private parsePayload(payload: unknown): ModelResponse {

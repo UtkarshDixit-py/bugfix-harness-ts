@@ -1,3 +1,5 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_BASE_URL,
@@ -157,4 +159,50 @@ describe("OpenAICompatModel", () => {
     }
     expect(() => new OpenAICompatModel()).toThrow(/No API key/);
   });
+
+  it("times out when the server never sends a response", async () => {
+    const { url, close } = await listen((req, res) => {
+      // Hang: no headers, no body.
+      void req;
+      void res;
+    });
+    try {
+      const model = new OpenAICompatModel({ apiKey: "test-key", baseUrl: url, timeoutMs: 200 });
+      const start = Date.now();
+      await expect(model.complete([{ role: "user", content: "hi" }])).rejects.toThrow(/timed out after 200ms/);
+      expect(Date.now() - start).toBeLessThan(2000);
+    } finally {
+      await close();
+    }
+  });
+
+  it("times out when headers arrive but the body hangs", async () => {
+    const { url, close } = await listen((req, res) => {
+      void req;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write("{");
+      // Never end the response.
+    });
+    try {
+      const model = new OpenAICompatModel({ apiKey: "test-key", baseUrl: url, timeoutMs: 200 });
+      const start = Date.now();
+      await expect(model.complete([{ role: "user", content: "hi" }])).rejects.toThrow(/timed out after 200ms/);
+      expect(Date.now() - start).toBeLessThan(2000);
+    } finally {
+      await close();
+    }
+  });
 });
+
+/** Local HTTP server helper for the timeout tests above. */
+async function listen(
+  handler: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const server: Server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
