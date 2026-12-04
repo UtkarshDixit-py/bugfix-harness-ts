@@ -1,0 +1,7 @@
+node_modules/
+eval_results/
+traces/
+.workdir-keep/
+*.tsbuildinfo
+.env
+.env.*
